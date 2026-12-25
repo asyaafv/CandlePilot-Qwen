@@ -1,0 +1,13 @@
+# Secrets — never commit
+.env
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Local state (order ledgers, replay state, logs)
+data/*.sqlite3
+data/*.json
+data/*.tmp
+*.log
