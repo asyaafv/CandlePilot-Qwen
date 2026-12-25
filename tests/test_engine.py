@@ -52,14 +52,15 @@ class FakeAnalyst:
                  "invalidation_conditions": []})
 
 
-def make_env(tmp_path, equity=10_000, analyst=None, cost_bps=10.0):
+def make_env(tmp_path, equity=10_000, analyst=None, cost_bps=10.0, **engine_kw):
     journal = Journal(tmp_path / "journal.sqlite3")
     broker = PaperBroker(equity, state_path=str(tmp_path / "broker.json"),
                          cost_bps=cost_bps)
     risk = RiskEngine(RiskLimits(), equity)
     feed = FakeFeed()
     engine = TradingEngine("TEST", TrendFollowing("TEST", fast=3, slow=5),
-                           risk, broker, feed, journal, analyst=analyst)
+                           risk, broker, feed, journal, analyst=analyst,
+                           **engine_kw)
     return engine, broker, risk, journal, feed
 
 

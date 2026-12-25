@@ -24,7 +24,8 @@ WORKING_STATES = (OrderState.PENDING, OrderState.PARTIALLY_FILLED)
 
 class TradingEngine:
     def __init__(self, symbol, strategy, risk, broker, feed, journal,
-                 analyst=None, max_candle_age_minutes=None):
+                 analyst=None, max_candle_age_minutes=None,
+                 stop_pct=None, target_pct=None):
         self.symbol = symbol
         self.strategy = strategy
         self.risk = risk
@@ -33,9 +34,11 @@ class TradingEngine:
         self.journal = journal
         self.analyst = analyst
         self.max_candle_age_minutes = max_candle_age_minutes
+        self.stop_pct = stop_pct        # e.g. 0.05 -> exit if close < entry*0.95
+        self.target_pct = target_pct    # e.g. 0.10 -> exit if close > entry*1.10
 
     # --- main loop ----------------------------------------------------
-    def tick(self, now, candles=None, news_text=None):
+    def tick(self, now, candles=None, news_text=None, prices=None):
         try:
             if candles is None:
                 candles = self.feed.get_candles(now=now)
@@ -47,10 +50,16 @@ class TradingEngine:
         price = candles[-1].close
 
         self.risk.roll_day(now.date())
-        equity = self.broker.equity({self.symbol: price})
+        equity = self.broker.equity(self._mark_prices(price, prices))
         self.risk.update_equity(equity)
 
         position_open = self.symbol in self.broker.positions
+        if position_open:
+            hit = self._protective_exit(price)
+            if hit:
+                kind, reason = hit
+                self.journal.log(kind, self.symbol, reason, now)
+                return self._try_exit(now, price)   # risk-reducing: never blocked
         signal = self.strategy.evaluate(candles, position_open)
         self.journal.log("signal", self.symbol,
                          f"{signal.action}: {signal.reason}", now)
@@ -139,7 +148,7 @@ class TradingEngine:
         elif order.state is OrderState.FILLED:
             value = order.filled_qty * order.avg_fill_price
             self.risk.on_fill(oid, sym, value if side == "BUY" else -value)
-            self.risk.update_equity(self.broker.equity({sym: price}))
+            self.risk.update_equity(self.broker.equity(self._mark_prices(price)))
             self.journal.log(
                 "fill", sym,
                 f"{side} {order.filled_qty} @ {order.avg_fill_price:.4f}", now)
@@ -148,6 +157,34 @@ class TradingEngine:
                              f"{order.state.value} {order.filled_qty}/{order.qty}",
                              now)
         return order
+
+    def _mark_prices(self, price, extra_prices=None):
+        """Mark ALL positions, not just this symbol — otherwise equity is
+        understated when other symbols are open, falsely triggering
+        daily-loss halts. Other symbols default to their avg cost."""
+        mark = dict(extra_prices or {})
+        for sym, pos in self.broker.positions.items():
+            mark.setdefault(sym, pos.avg_cost)
+        mark[self.symbol] = price
+        return mark
+
+    def _protective_exit(self, price):
+        """Stop-loss / take-profit defined at entry (video Step 8: decide
+        your exit before you enter). Returns (journal_kind, reason) or None."""
+        pos = self.broker.positions.get(self.symbol)
+        if pos is None or pos.avg_cost <= 0:
+            return None
+        if self.stop_pct is not None and price < pos.avg_cost * (1 - self.stop_pct):
+            stop_px = pos.avg_cost * (1 - self.stop_pct)
+            return ("stop_exit",
+                    f"close {price:.2f} < stop {stop_px:.2f} "
+                    f"(-{self.stop_pct:.0%} from entry)")
+        if self.target_pct is not None and price > pos.avg_cost * (1 + self.target_pct):
+            tgt = pos.avg_cost * (1 + self.target_pct)
+            return ("target_exit",
+                    f"close {price:.2f} > target {tgt:.2f} "
+                    f"(+{self.target_pct:.0%} from entry)")
+        return None
 
     def _has_working_order(self):
         return any(o.symbol == self.symbol and o.state in WORKING_STATES
